@@ -49,29 +49,51 @@ from ..base import (
         _resolve_type,
 )
 from ..literal import BooleanExpression, NullExpression
+from .resolution import FunctionCallExpression
 
 if TYPE_CHECKING:
     from ...engine.context import Context
 
+
+class _KeyProbe(object):
+    """Equal to the same mapping keys as *item*, and keeps the key that was found."""
+    __slots__ = ('item', 'key')
+
+    def __init__(self, item: Any) -> None:
+        self.item = item
+        self.key = item
+
+    def __eq__(self, other: Any) -> bool:
+        if self.item is other or self.item == other:
+            self.key = other
+            return True
+        return False
+
+    def __hash__(self) -> int:
+        return hash(self.item)
+
+
 def _is_same_key_type(key: Any, item: Any) -> bool:
     if isinstance(key, tuple) and isinstance(item, tuple):
-        return all(map(_is_same_key_type, key, item))
+        return len(key) == len(item) and all(map(_is_same_key_type, key, item))
+    if isinstance(key, frozenset) and isinstance(item, frozenset):
+        if len(key) != len(item):
+            return False
+        for value in item:
+            probe = _KeyProbe(value)
+            if probe not in key or not _is_same_key_type(probe.key, value):
+                return False
+        return True
     return isinstance(key, bool) == isinstance(item, bool)
 
 
-def _mapping_has_same_key_type(mapping: collections.abc.Mapping, item: Any) -> bool:
-    if isinstance(item, tuple) or item in (0, 1):
-        # Python considers true and 1 to be the same key
-        key = next((key for key in mapping if key == item), item)
-        return _is_same_key_type(key, item)
-    return True
-
-
-def _mapping_getitem(mapping: collections.abc.Mapping, item: Any) -> Any:
-    value = operator.getitem(mapping, item)
-    if not _mapping_has_same_key_type(mapping, item):
-        raise KeyError(item)
-    return value
+def _is_other_key_type(container: Any, item: Any) -> bool:
+    """Whether *item* only equals a key of another type, such as ``True`` and ``1``."""
+    # other mappings may convert the key on lookup, which the probe does not support
+    if not isinstance(container, dict):
+        return False
+    probe = _KeyProbe(item)
+    return dict.__contains__(container, probe) and not _is_same_key_type(probe.key, item)
 
 
 class ContainsExpression(ExpressionBase):
@@ -113,9 +135,7 @@ class ContainsExpression(ExpressionBase):
         if container_value_type == DataType.BYTES or container_value_type == DataType.STRING:
             if DataType.from_value(member_value) != container_value_type:
                 raise errors.EvaluationError('data type mismatch')
-        if isinstance(container_value, collections.abc.Mapping):
-            return member_value in container_value and _mapping_has_same_key_type(container_value, member_value)
-        return bool(member_value in container_value)
+        return member_value in container_value and not _is_other_key_type(container_value, member_value)
 
     def reduce(self) -> ExpressionBase:
         if not _is_reduced(self.container, self.member):
@@ -128,6 +148,13 @@ class ContainsExpression(ExpressionBase):
         self.member.to_graphviz(digraph, *args, **kwargs)
         digraph.edge(str(id(self)), str(id(self.container)), label='container')
         digraph.edge(str(id(self)), str(id(self.member)), label='member')
+
+def _is_function_result(expression: ExpressionBase) -> bool:
+    # whether or not *expression* is a function call or a member of its result, the function can return the same object with
+    # different contents the next time
+    while isinstance(expression, (GetAttributeExpression, GetItemExpression)):
+        expression = expression.object if isinstance(expression, GetAttributeExpression) else expression.container
+    return isinstance(expression, FunctionCallExpression)
 
 class GetAttributeExpression(ExpressionBase):
     """A class representing an expression in which *name* is retrieved as an attribute of *object*."""
@@ -214,7 +241,7 @@ class GetAttributeExpression(ExpressionBase):
                             suggestion=suggest_symbol(self.name, self._object_type.attributes.keys())
                     ) from None
                 value = default_value
-            return self._new_value(value, verify_type=False)
+            return self._new_value(value, verify_type=False, reuse=not _is_function_result(self.object))
 
         attribute_error = None
         try:
@@ -222,7 +249,8 @@ class GetAttributeExpression(ExpressionBase):
         except errors.AttributeResolutionError as error:
             attribute_error = error
         else:
-            return self._new_value(value, verify_type=False)
+            # these are new objects each time, e.g. the values of a MAPPING
+            return self._new_value(value, verify_type=False, reuse=False)
 
         if isinstance(resolved_obj, collections.abc.Mapping) and not isinstance(resolved_obj, _builtins.Builtins):
             if not self.context.mapping_attribute_lookup:
@@ -241,7 +269,7 @@ class GetAttributeExpression(ExpressionBase):
                 attribute_error.suggestion = suggestion
                 raise attribute_error from None
             value = default_value
-        return self._new_value(value, verify_type=False)
+        return self._new_value(value, verify_type=False, reuse=not _is_function_result(self.object))
 
     def reduce(self) -> ExpressionBase:
         if not _is_reduced(self.object):
@@ -331,15 +359,14 @@ class GetItemExpression(ExpressionBase):
             _assert_is_integer_number(resolved_item)
             resolved_item = int(resolved_item)
         try:
-            if isinstance(resolved_obj, collections.abc.Mapping):
-                value = _mapping_getitem(resolved_obj, resolved_item)
-            else:
-                value = operator.getitem(resolved_obj, resolved_item)
+            value = operator.getitem(resolved_obj, resolved_item)
+            if _is_other_key_type(resolved_obj, resolved_item):
+                raise KeyError(resolved_item)
         except (IndexError, KeyError):
             if self.safe:
                 return None
             raise errors.LookupError(resolved_obj, resolved_item)
-        return self._new_value(value, verify_type=False)
+        return self._new_value(value, verify_type=False, reuse=not _is_function_result(self.container))
 
     def reduce(self) -> ExpressionBase:
         if DataType.is_type(self.container.result_type, DataType.MAPPING):

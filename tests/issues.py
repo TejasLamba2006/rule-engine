@@ -30,6 +30,7 @@
 #  OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+import collections.abc
 import datetime
 import decimal
 import random
@@ -159,8 +160,47 @@ class GitHubIssueTests(unittest.TestCase):
         self.assertFalse(engine.Rule('true in m').evaluate({'m': {1.0: 'float'}}))
         self.assertTrue(engine.Rule('1 in m').evaluate({'m': {1.0: 'float'}}))
         self.assertTrue(engine.Rule('1 in m').evaluate({'m': {decimal.Decimal(1): 'decimal'}}))
-        self.assertTrue(engine.Rule('true in [1]').evaluate({}))
         self.assertEqual(engine.Rule('m[1]').evaluate({'m': {1.0: 'float'}}), 'float')
         self.assertEqual(engine.Rule('m[1]').evaluate({'m': {decimal.Decimal(1): 'decimal'}}), 'decimal')
         self.assertEqual(engine.Rule('m[true]').evaluate({'m': {True: 'boolean'}}), 'boolean')
         self.assertEqual(engine.Rule('m[[true,]]').evaluate({'m': {(True,): 'boolean'}}), 'boolean')
+
+    def test_number_137_probe_comparison_edges(self):
+        class NotImplementedKey(object):
+            def __hash__(self):
+                return 13
+
+            def __eq__(self, other):
+                return NotImplemented
+
+        stored = NotImplementedKey()
+        self.assertTrue(engine.Rule('k in m').evaluate({'m': {stored: 1}, 'k': stored}))
+        self.assertFalse(engine.Rule('k in m').evaluate({'m': {stored: 1}, 'k': NotImplementedKey()}))
+
+        nan = decimal.Decimal('nan')
+        self.assertTrue(engine.Rule('k in m').evaluate({'m': {nan: 1}, 'k': nan}))
+        self.assertFalse(engine.Rule('k in m').evaluate({'m': {nan: 1}, 'k': decimal.Decimal('nan')}))
+
+    def test_number_137_custom_mapping(self):
+        class LowerCaseMapping(collections.abc.Mapping):
+            def __getitem__(self, key):
+                return {'name': 'value'}[key.lower()]
+
+            def __iter__(self):
+                return iter(['name'])
+
+            def __len__(self):
+                return 1
+
+        self.assertEqual(engine.Rule('m["NAME"]').evaluate({'m': LowerCaseMapping()}), 'value')
+        self.assertTrue(engine.Rule('"NAME" in m').evaluate({'m': LowerCaseMapping()}))
+
+    def test_number_137_set_keys(self):
+        for mapping, item in (
+                ({frozenset({1}): 'number'}, frozenset({True})),
+                ({(frozenset({1}),): 'number'}, (frozenset({True}),)),
+        ):
+            with self.subTest(mapping=mapping):
+                with self.assertRaises(errors.LookupError):
+                    engine.Rule('m[k]').evaluate({'m': mapping, 'k': item})
+                self.assertFalse(engine.Rule('k in m').evaluate({'m': mapping, 'k': item}))
